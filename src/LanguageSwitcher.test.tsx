@@ -218,6 +218,33 @@ describe('LanguageSwitcher', () => {
     expect(triggerText()).toContain('Português BR')
   })
 
+  it('undoes a pending translation when the next choice is not offered by Google', async () => {
+    vi.useFakeTimers()
+    const languages = [
+      { code: 'pt', label: 'Português BR', flag: '' },
+      { code: 'en', label: 'English', flag: '' },
+      { code: 'xx', label: 'Unlisted', flag: '' },
+    ]
+    const scope = render(<LanguageSwitcher loadGoogleTranslate={false} translateTargetId="unlisted-target" languages={languages} />)
+    appendGoogleCombo('unlisted-target', { delay: 300 })
+    await pick(scope, 'English')
+    await pick(scope, 'Unlisted')
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(document.documentElement.className).toBe('')
+    expect(triggerText()).toContain('Português BR')
+  })
+
+  it('keeps the saved language while the host has not loaded Google yet', async () => {
+    vi.resetModules()
+    const { default: Fresh } = await import('./LanguageSwitcher')
+    vi.useFakeTimers()
+    document.cookie = 'googtrans=/pt/en;path=/'
+    const scope = render(<Fresh loadGoogleTranslate={false} translateTargetId="consent-target" />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(11000) })
+    expect(document.cookie).toContain('googtrans')
+    expect(scope.querySelector('[role="alert"]')).toBeNull()
+  })
+
   it('labels the page in its own language when pageLanguage is not Portuguese', () => {
     render(<LanguageSwitcher loadGoogleTranslate={false} pageLanguage="en" />)
     expect(triggerText()).toContain('English')

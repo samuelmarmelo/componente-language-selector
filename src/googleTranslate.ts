@@ -380,7 +380,10 @@ export async function translatePage(
 
   const ready = await ensureGoogleTranslate(options)
   if (switchId !== currentSwitch) return 'superseded'
-  if (!ready) return 'failed'
+  if (!ready) {
+    undoLateAnswer(languageBefore, options)
+    return 'failed'
+  }
 
   if (language === pageLanguage) {
     // Google lists the page's own language only shortly after the first
@@ -391,6 +394,7 @@ export async function translatePage(
     }
   } else if (!isListed(language, options.targetId)) {
     // An unlisted code would clear the select instead of translating.
+    undoLateAnswer(languageBefore, options)
     return 'failed'
   }
 

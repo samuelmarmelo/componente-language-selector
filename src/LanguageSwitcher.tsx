@@ -10,6 +10,7 @@ import cnFlag from './assets/flags/cn.svg'
 import jpFlag from './assets/flags/jp.svg'
 import {
   ensureGoogleTranslate,
+  findGoogleTranslateCombo,
   GOOGLE_TRANSLATE_DEFAULTS,
   readAppliedLanguage,
   readGoogleTranslateLanguage,
@@ -163,6 +164,8 @@ export default function LanguageSwitcher({
     savedLanguageRestoreStarted = true
     void translatePage(savedCode, options).then((result) => {
       if (result !== 'failed') return
+      // The host may load Google later (after consent, for instance) and still use the cookie.
+      if (!loadGoogleTranslate && !findGoogleTranslateCombo(options.targetId)) return
       clearGoogleTranslateLanguage()
       notifyLanguageApplied(pageLanguage)
       setPermissionNotice(true)

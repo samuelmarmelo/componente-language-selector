@@ -134,7 +134,7 @@ bash tests/smoke.sh
 npm run test:vanilla
 ```
 
-O pacote foi validado com lint ESLint, onze testes unitários do adaptador, dezesseis testes de interação do componente, dezenove testes da versão vanilla (`npm run test:vanilla`), typecheck/declaration build e build Vite. O smoke test também bloqueia referências de produção a navegação por locale, filtros de posts e query strings, além de verificar a espera pelo combo, a sequência dupla de `change`, a tag singleton sem `async` e a API do host disponibilizada tardiamente.
+O pacote foi validado com lint ESLint, onze testes unitários do adaptador, dezoito testes de interação do componente, dezenove testes da versão vanilla (`npm run test:vanilla`), typecheck/declaration build e build Vite. O smoke test também bloqueia referências de produção a navegação por locale, filtros de posts e query strings, além de verificar a espera pelo combo, a sequência dupla de `change`, a tag singleton sem `async` e a API do host disponibilizada tardiamente.
 
 ## Versão vanilla
 
