@@ -4,6 +4,8 @@ export interface GoogleTranslateOptions {
   includedLanguages?: string
   scriptUrl?: string
   timeoutMs?: number
+  /** `false` when the host loads and initializes Google: only wait for its combo. */
+  loadScript?: boolean
 }
 
 export type TranslateResult = 'applied' | 'failed' | 'superseded'
@@ -44,6 +46,8 @@ const APPLY_TIMEOUT_MS = 10000
 
 let currentSwitch = 0
 let cancelWait: (() => void) | null = null
+let pendingRequest = ''
+let lateObserver: MutationObserver | null = null
 let originalLang = ''
 let loaderFailed = false
 let pageTitle = ''
@@ -110,9 +114,10 @@ export function clearGoogleTranslateLanguage(): void {
   try {
     const expired = `${COOKIE_NAME}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`
     document.cookie = expired
-    // Google also stores the cookie for the whole domain.
-    document.cookie = `${expired};domain=${document.location.hostname}`
-    document.cookie = `${expired};domain=.${document.location.hostname}`
+    // Google also stores it on the parent domain (on www.site.com, .site.com).
+    for (let domain = document.location.hostname; domain; domain = domain.split('.').slice(1).join('.')) {
+      document.cookie = `${expired};domain=${domain}`
+    }
   } catch {
     // SafeWidget: cookie restrictions must never break the page.
   }
@@ -249,17 +254,20 @@ export function ensureGoogleTranslate(options: GoogleTranslateOptions): Promise<
   const existingCombo = findGoogleTranslateCombo(normalized.targetId)
   if (existingCombo && existingCombo.options.length > 0) return Promise.resolve(true)
 
+  const hostManaged = options.loadScript === false
   const currentWindow = getWindow()
   const previousCallback = currentWindow?.[CALLBACK_NAME]
-  if (currentWindow) {
+  if (currentWindow && !hostManaged) {
     currentWindow[CALLBACK_NAME] = () => {
       if (typeof previousCallback === 'function') previousCallback()
       initializeGoogleTranslate(normalized)
     }
   }
 
-  getOrCreateScript(normalized.scriptUrl)
-  initializeGoogleTranslate(normalized)
+  if (!hostManaged) {
+    getOrCreateScript(normalized.scriptUrl)
+    initializeGoogleTranslate(normalized)
+  }
 
   return new Promise((resolve) => {
     let startedAt = Date.now()
@@ -271,7 +279,7 @@ export function ensureGoogleTranslate(options: GoogleTranslateOptions): Promise<
         resolve(true)
         return
       }
-      if (loaderFailed || Date.now() - startedAt >= normalized.timeoutMs) {
+      if ((loaderFailed && !hostManaged) || Date.now() - startedAt >= normalized.timeoutMs) {
         const target = getTarget(normalized.targetId)
         if (target) clearInitializationMarker(target)
         resolve(false)
@@ -280,7 +288,7 @@ export function ensureGoogleTranslate(options: GoogleTranslateOptions): Promise<
       // A host script may finish loading after the first call. Re-enter the
       // initializer on every poll; the pending guard prevents duplicate
       // constructors while still allowing a late Google API to bootstrap.
-      initializeGoogleTranslate(normalized)
+      if (!hostManaged) initializeGoogleTranslate(normalized)
       window.setTimeout(poll, 50)
     }
     poll()
@@ -329,41 +337,69 @@ function waitForGoogleMark(language: string, pageLanguage: string): Promise<Tran
   })
 }
 
+function isListed(language: string, targetId: string): boolean {
+  return Array.from(findGoogleTranslateCombo(targetId)?.options || []).some((option) => option.value === language)
+}
+
+/**
+ * Google cannot cancel a request in progress. Without this, a late answer would
+ * translate the page after the switcher had already gone back.
+ */
+function undoLateAnswer(language: string, options: GoogleTranslateOptions): void {
+  const late = pendingRequest
+  if (!late || late === language) return
+  lateObserver = new MutationObserver(() => {
+    if (isPageTranslated() && document.documentElement.getAttribute('lang') === late) void translatePage(language, options)
+  })
+  lateObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'lang'] })
+}
+
 /**
  * Asks Google for a language and resolves only when the page shows it.
  * The last request always wins: an older one resolves as `superseded`.
  */
 export async function translatePage(
   language: string,
-  options: GoogleTranslateOptions & { loadScript?: boolean },
+  options: GoogleTranslateOptions,
 ): Promise<TranslateResult> {
   const pageLanguage = options.pageLanguage || DEFAULT_PAGE_LANGUAGE
   const html = document.documentElement
   const switchId = ++currentSwitch
   cancelWait?.()
+  lateObserver?.disconnect()
+  lateObserver = null
+  const languageBefore = readAppliedLanguage(pageLanguage)
 
   if (!isPageTranslated()) {
     if (html.lang && html.lang !== 'auto') originalLang = html.lang
-    if (language === pageLanguage) return 'applied'
+    if (language === pageLanguage) {
+      undoLateAnswer(pageLanguage, options)
+      return 'applied'
+    }
   }
 
-  const request = () => {
-    const combo = findGoogleTranslateCombo(options.targetId)
-    // Google omits the page's own language from the list; any other missing code
-    // would clear the select and silently restore the original page.
-    const listed = Array.from(combo?.options || []).some((option) => option.value === language)
-    return (listed || language === pageLanguage) && applyGoogleTranslateLanguage(language, options.targetId)
+  const ready = await ensureGoogleTranslate(options)
+  if (switchId !== currentSwitch) return 'superseded'
+  if (!ready) return 'failed'
+
+  if (language === pageLanguage) {
+    // Google lists the page's own language only shortly after the first
+    // translation; until then it silently ignores a request to restore.
+    for (let i = 0; i < 30 && !isListed(language, options.targetId); i += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 100))
+      if (switchId !== currentSwitch) return 'superseded'
+    }
+  } else if (!isListed(language, options.targetId)) {
+    // An unlisted code would clear the select instead of translating.
+    return 'failed'
   }
 
-  if (!request()) {
-    if (options.loadScript === false) return 'failed'
-    const ready = await ensureGoogleTranslate(options)
-    if (switchId !== currentSwitch) return 'superseded'
-    if (!ready || !request()) return 'failed'
-  }
-
+  pendingRequest = language
+  if (!applyGoogleTranslateLanguage(language, options.targetId)) return 'failed'
   const result = await waitForGoogleMark(language, pageLanguage)
+  if (result === 'failed') undoLateAnswer(languageBefore, options)
   if (result !== 'applied') return result
+  pendingRequest = ''
   if (language === pageLanguage) {
     html.lang = originalLang || pageLanguage // Google leaves lang="auto"
     stopTitleSync()

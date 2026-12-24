@@ -3,16 +3,15 @@ import { act, type ReactElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import LanguageSwitcher from './LanguageSwitcher'
-import { setGoogleTranslatePageTitle } from './googleTranslate'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 let root: Root | null = null
 let container: HTMLDivElement | null = null
 
-/** Mimics Google: a combo change marks <html>; back to the source it goes
+/** Mimics Google: a combo change marks <html> after `delay`, and only then does "pt" join the list; back to the source it goes
  * through `translated-ltr` + lang="pt" and ends without the class, with lang="auto". */
-function appendGoogleCombo(targetId: string, { responds = true } = {}) {
+function appendGoogleCombo(targetId: string, { responds = true, delay = 0 } = {}) {
   document.getElementById(targetId)?.insertAdjacentHTML(
     'beforeend',
     '<select class="goog-te-combo"><option value=""></option><option value="en">English</option><option value="es">Español</option></select>',
@@ -21,9 +20,18 @@ function appendGoogleCombo(targetId: string, { responds = true } = {}) {
   combo.addEventListener('change', () => {
     if (!responds) return
     const html = document.documentElement
-    if (combo.value) {
-      html.className = 'translated-ltr'
-      html.lang = combo.value
+    const requested = combo.value
+    if (!requested) return
+    if (requested !== 'pt') {
+      const mark = () => {
+        html.className = 'translated-ltr'
+        html.lang = requested
+        window.setTimeout(() => {
+          if (!combo.querySelector('[value="pt"]')) combo.add(new Option('Português', 'pt'))
+        }, 20)
+      }
+      if (delay) window.setTimeout(mark, delay)
+      else mark()
       return
     }
     html.lang = 'pt'
@@ -81,8 +89,10 @@ describe('LanguageSwitcher', () => {
   })
 
   it('does not show an unapplied language when the Google combo is absent', async () => {
+    vi.useFakeTimers()
     const scope = render(<LanguageSwitcher loadGoogleTranslate={false} translateTargetId="missing-google-target" />)
     await pick(scope, 'English')
+    await act(async () => { await vi.advanceTimersByTimeAsync(10100) })
 
     expect(triggerText()).toContain('Português BR')
     expect(document.cookie).not.toContain('googtrans')
@@ -173,11 +183,61 @@ describe('LanguageSwitcher', () => {
     expect(document.title).toBe('Contact — Site')
 
     await pick(scope, 'Português BR')
-    expect(document.title).toBe('Contato')
+    await act(async () => { await vi.waitFor(() => expect(document.title).toBe('Contato')) })
     expect(document.documentElement.lang).toBe('pt-BR')
     expect(document.querySelector('.ls-title-mirror')).toBeNull()
     expect(document.cookie).not.toContain('googtrans')
-    setGoogleTranslatePageTitle('')
+  })
+
+  it('undoes a late answer when the user has already gone back to Portuguese', async () => {
+    vi.useFakeTimers()
+    const scope = render(<LanguageSwitcher loadGoogleTranslate={false} translateTargetId="late-target" />)
+    appendGoogleCombo('late-target', { delay: 300 })
+    await pick(scope, 'English')
+    await pick(scope, 'Português BR')
+    expect(triggerText()).toContain('Português BR')
+    await act(async () => { await vi.advanceTimersByTimeAsync(299) })
+    expect(document.documentElement.className).toBe('')
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(document.documentElement.className).toBe('translated-ltr')
+    await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+    expect(document.documentElement.className).toBe('')
+    expect(triggerText()).toContain('Português BR')
+    expect(document.cookie).not.toContain('googtrans')
+  })
+
+  it('undoes an answer that arrives after the deadline', async () => {
+    vi.useFakeTimers()
+    const scope = render(<LanguageSwitcher loadGoogleTranslate={false} translateTargetId="slow-target" />)
+    appendGoogleCombo('slow-target', { delay: 12000 })
+    await pick(scope, 'English')
+    await act(async () => { await vi.advanceTimersByTimeAsync(11000) })
+    expect(scope.querySelector('[role="alert"]')).not.toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(document.documentElement.className).toBe('')
+    expect(triggerText()).toContain('Português BR')
+  })
+
+  it('labels the page in its own language when pageLanguage is not Portuguese', () => {
+    render(<LanguageSwitcher loadGoogleTranslate={false} pageLanguage="en" />)
+    expect(triggerText()).toContain('English')
+  })
+
+  it('keeps the title of the instances that remain when another one unmounts', async () => {
+    const tree = (drawer: boolean) => (
+      <>
+        <LanguageSwitcher loadGoogleTranslate={false} translateTargetId="titles-target" pageTitle="Sobre" />
+        {drawer && <LanguageSwitcher loadGoogleTranslate={false} pageTitle="Sobre" />}
+      </>
+    )
+    const scope = render(tree(true))
+    appendGoogleCombo('titles-target')
+    await act(async () => root?.render(tree(false)))
+    await pick(scope, 'English')
+    expect(document.querySelector('.ls-title-mirror')?.textContent).toBe('Sobre')
+    act(() => root?.render(<p>outra rota</p>))
+    await act(async () => { document.title = 'Sem seletor' })
+    expect(document.title).toBe('Sem seletor')
   })
 })
 
@@ -255,12 +315,31 @@ describe('LanguageSwitcher com várias instâncias', () => {
     expect(drawer.querySelector('[role="alert"]')).toBeNull()
   })
 
+  it('remontar o seletor durante a restauração não perde o idioma salvo', async () => {
+    vi.resetModules()
+    const { default: Fresh } = await import('./LanguageSwitcher')
+    vi.useFakeTimers()
+    document.cookie = 'googtrans=/pt/en;path=/'
+    const constructor = vi.fn(function (_options: unknown, targetId: string) {
+      window.setTimeout(() => appendGoogleCombo(targetId), 500)
+    })
+    ;(window as Window & { google?: unknown }).google = { translate: { TranslateElement: constructor } }
+    render(<Fresh key="a" />)
+    await act(async () => root?.render(<Fresh key="b" />))
+    await act(async () => { await vi.advanceTimersByTimeAsync(10500) })
+    expect(document.documentElement.lang).toBe('en')
+    expect(triggerText()).toContain('English')
+    expect(document.cookie).toContain('googtrans')
+  })
+
   it('idioma salvo que o Google não consegue aplicar volta ao original, com aviso', async () => {
     vi.useFakeTimers()
+    vi.resetModules()
+    const { default: Fresh } = await import('./LanguageSwitcher')
     document.cookie = 'googtrans=/pt/en;path=/'
     const constructor = vi.fn(function (_options: unknown, targetId: string) { appendGoogleCombo(targetId, { responds: false }) })
     ;(window as Window & { google?: unknown }).google = { translate: { TranslateElement: constructor } }
-    const scope = render(<LanguageSwitcher />)
+    const scope = render(<Fresh />)
     expect(triggerText()).toContain('English')
     await act(async () => { await vi.advanceTimersByTimeAsync(10100) })
     expect(triggerText()).toContain('Português BR')

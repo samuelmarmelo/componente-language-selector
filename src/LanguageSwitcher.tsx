@@ -65,25 +65,30 @@ export const DEFAULT_LANGUAGES: LanguageOption[] = [
  */
 type LanguageListener = (languageCode: string) => void
 const languageListeners = new Set<LanguageListener>()
-let sharedTargetId: string | null = null
+const SHARED_TARGET_ID = 'ls-google-translate-shared-target'
 let savedLanguageRestoreStarted = false
 
 function notifyLanguageApplied(languageCode: string): void {
   languageListeners.forEach((listener) => listener(languageCode))
 }
 
+/** Títulos das instâncias montadas; vale o mais recente, e sair não apaga o das outras. */
+const pageTitles: string[] = []
+
 /**
- * Sem `translateTargetId`, a primeira instância montada é dona do alvo do
- * Google; as demais reutilizam esse alvo. Assim o widget (e a restauração do
- * idioma salvo no cookie) acontece uma única vez por página.
+ * Sem `translateTargetId`, o alvo do Google é um só por página e fica no <body>:
+ * dentro de uma instância, ele sumiria com ela ao desmontar.
  */
-function resolveTargetId(ownTargetId: string, hostTargetId?: string): string {
+function resolveTargetId(hostTargetId?: string): string {
   if (hostTargetId) return hostTargetId
-  if (sharedTargetId && typeof document !== 'undefined' && document.getElementById(sharedTargetId)) {
-    return sharedTargetId
+  if (!document.getElementById(SHARED_TARGET_ID)) {
+    const target = document.createElement('div')
+    target.id = SHARED_TARGET_ID
+    target.className = 'ls-google-translate-target'
+    target.setAttribute('aria-hidden', 'true')
+    document.body.appendChild(target)
   }
-  sharedTargetId = ownTargetId
-  return ownTargetId
+  return SHARED_TARGET_ID
 }
 
 const FLAG_STYLE = {
@@ -101,7 +106,7 @@ export default function LanguageSwitcher({
   loadGoogleTranslate = true,
   googleTranslateScriptUrl = GOOGLE_TRANSLATE_DEFAULTS.scriptUrl,
   translateTargetId,
-  defaultLanguage = 'pt',
+  defaultLanguage = pageLanguage,
   className = '',
   pageTitle = '',
   onLanguageChange,
@@ -113,7 +118,6 @@ export default function LanguageSwitcher({
   const rootRef = useRef<HTMLDivElement>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const listId = useId().replace(/:/g, '')
-  const ownTargetId = translateTargetId || `${listId}-google-translate-target`
   const current = languages.find((language) => language.code === currentCode) ||
     languages.find((language) => language.code === defaultLanguage) ||
     languages[0]
@@ -133,20 +137,26 @@ export default function LanguageSwitcher({
   }, [languages])
 
   useEffect(() => {
-    if (pageTitle) setGoogleTranslatePageTitle(pageTitle)
+    if (!pageTitle) return
+    pageTitles.push(pageTitle)
+    setGoogleTranslatePageTitle(pageTitle)
+    return () => {
+      pageTitles.splice(pageTitles.lastIndexOf(pageTitle), 1)
+      setGoogleTranslatePageTitle(pageTitles[pageTitles.length - 1] || '')
+    }
   }, [pageTitle])
 
   useEffect(() => {
-    if (!loadGoogleTranslate) return
     const options = {
-      targetId: resolveTargetId(ownTargetId, translateTargetId),
+      targetId: resolveTargetId(translateTargetId),
       pageLanguage,
       includedLanguages,
       scriptUrl: googleTranslateScriptUrl,
+      loadScript: loadGoogleTranslate,
     }
     const savedCode = readGoogleTranslateLanguage(pageLanguage)
     if (savedCode === pageLanguage || savedLanguageRestoreStarted) {
-      void ensureGoogleTranslate(options)
+      if (loadGoogleTranslate) void ensureGoogleTranslate(options)
       return
     }
     // Once per page: the saved label is only true if Google can still translate.
@@ -157,7 +167,7 @@ export default function LanguageSwitcher({
       notifyLanguageApplied(pageLanguage)
       setPermissionNotice(true)
     })
-  }, [googleTranslateScriptUrl, includedLanguages, loadGoogleTranslate, ownTargetId, pageLanguage, translateTargetId])
+  }, [googleTranslateScriptUrl, includedLanguages, loadGoogleTranslate, pageLanguage, translateTargetId])
 
   useEffect(() => {
     const handler = (event: MouseEvent) => {
@@ -180,7 +190,7 @@ export default function LanguageSwitcher({
     rootRef.current?.querySelector<HTMLButtonElement>('.ls-trigger')?.focus()
 
     void translatePage(language.code, {
-      targetId: resolveTargetId(ownTargetId, translateTargetId),
+      targetId: resolveTargetId(translateTargetId),
       pageLanguage,
       includedLanguages,
       scriptUrl: googleTranslateScriptUrl,
@@ -194,7 +204,7 @@ export default function LanguageSwitcher({
       setPermissionNotice(result === 'failed')
       if (result === 'applied') onLanguageChange?.(code)
     })
-  }, [googleTranslateScriptUrl, includedLanguages, loadGoogleTranslate, onLanguageChange, ownTargetId, pageLanguage, translateTargetId])
+  }, [googleTranslateScriptUrl, includedLanguages, loadGoogleTranslate, onLanguageChange, pageLanguage, translateTargetId])
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'Escape') {
@@ -289,7 +299,7 @@ export default function LanguageSwitcher({
         </div>
       )}
 
-      <div id={ownTargetId} className="ls-google-translate-target" aria-hidden="true" />
+      {translateTargetId && <div id={translateTargetId} className="ls-google-translate-target" aria-hidden="true" />}
 
       {permissionNotice && (
         <aside className="ls-permission-notice" role="alert" aria-live="assertive">
