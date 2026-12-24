@@ -129,6 +129,18 @@ body {
   top: 0 !important;
 }
 
+/* Must stay inside the viewport: Google only translates what is visible. */
+.ls-title-mirror {
+  position: fixed;
+  top: 0;
+  left: 0;
+  max-width: 100vw;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+}
+
 @media (max-width: 768px) {
   .ls-trigger {
     max-width: 145px;

@@ -6,6 +6,8 @@ export interface GoogleTranslateOptions {
   timeoutMs?: number
 }
 
+export type TranslateResult = 'applied' | 'failed' | 'superseded'
+
 type TranslateElementConstructor = new (
   options: {
     pageLanguage: string
@@ -38,6 +40,15 @@ const INITIALIZATION_ATTRIBUTE = 'data-component-language-switcher-google-transl
 const INITIALIZATION_STARTED_ATTRIBUTE = `${INITIALIZATION_ATTRIBUTE}-at`
 const INITIALIZATION_STALE_MS = 1000
 const COOKIE_NAME = 'googtrans'
+const APPLY_TIMEOUT_MS = 10000
+
+let currentSwitch = 0
+let cancelWait: (() => void) | null = null
+let originalLang = ''
+let loaderFailed = false
+let pageTitle = ''
+let titleMirror: HTMLElement | null = null
+let titleObserver: MutationObserver | null = null
 
 function getWindow(): GoogleTranslateWindow | null {
   return typeof window === 'undefined' ? null : (window as GoogleTranslateWindow)
@@ -81,11 +92,11 @@ export function readGoogleTranslateLanguage(defaultLanguage = DEFAULT_PAGE_LANGU
  * Writes Google's standard translation cookie at the site root.
  * No query parameter, pathname, post identifier or content state is changed.
  */
-export function writeGoogleTranslateLanguage(language: string): void {
+export function writeGoogleTranslateLanguage(language: string, pageLanguage = DEFAULT_PAGE_LANGUAGE): void {
   if (typeof document === 'undefined') return
 
   try {
-    const value = `/${DEFAULT_PAGE_LANGUAGE}/${language}`
+    const value = `/${pageLanguage}/${language}`
     const expires = 'expires=Thu, 31 Dec 2099 23:59:59 UTC;path=/;SameSite=Lax'
     document.cookie = `${COOKIE_NAME}=${encodeURIComponent(value)};${expires}`
   } catch {
@@ -97,7 +108,11 @@ export function clearGoogleTranslateLanguage(): void {
   if (typeof document === 'undefined') return
 
   try {
-    document.cookie = `${COOKIE_NAME}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`
+    const expired = `${COOKIE_NAME}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`
+    document.cookie = expired
+    // Google also stores the cookie for the whole domain.
+    document.cookie = `${expired};domain=${document.location.hostname}`
+    document.cookie = `${expired};domain=.${document.location.hostname}`
   } catch {
     // SafeWidget: cookie restrictions must never break the page.
   }
@@ -199,6 +214,13 @@ function getOrCreateScript(scriptUrl: string): HTMLScriptElement | null {
     script.async = false
     script.src = `${scriptUrl}${scriptUrl.includes('?') ? '&' : '?'}cb=${CALLBACK_NAME}`
     script.setAttribute(SCRIPT_ATTRIBUTE, 'true')
+    loaderFailed = false
+    script.onerror = () => {
+      // Otherwise the next attempt would reuse the tag that already failed.
+      loaderFailed = true
+      script.remove()
+      if (currentWindow) delete currentWindow.gt_translate_script
+    }
     ;(document.body || document.head).appendChild(script)
     if (currentWindow) currentWindow.gt_translate_script = script
     return script
@@ -240,14 +262,16 @@ export function ensureGoogleTranslate(options: GoogleTranslateOptions): Promise<
   initializeGoogleTranslate(normalized)
 
   return new Promise((resolve) => {
-    const startedAt = Date.now()
+    let startedAt = Date.now()
     const poll = () => {
+      // Browsers hold Google back in background tabs, so that time does not count.
+      if (document.hidden) startedAt = Date.now()
       const combo = findGoogleTranslateCombo(normalized.targetId)
       if (combo && combo.options.length > 0) {
         resolve(true)
         return
       }
-      if (Date.now() - startedAt >= normalized.timeoutMs) {
+      if (loaderFailed || Date.now() - startedAt >= normalized.timeoutMs) {
         const target = getTarget(normalized.targetId)
         if (target) clearInitializationMarker(target)
         resolve(false)
@@ -261,6 +285,137 @@ export function ensureGoogleTranslate(options: GoogleTranslateOptions): Promise<
     }
     poll()
   })
+}
+
+function isPageTranslated(): boolean {
+  return /\btranslated-(ltr|rtl)\b/.test(document.documentElement.className)
+}
+
+/**
+ * Language Google is really showing. It marks `<html>` (never `<body>`) with
+ * `translated-ltr|rtl` and the exact requested code in `lang`; the combo value
+ * only proves that the request was made.
+ */
+export function readAppliedLanguage(pageLanguage = DEFAULT_PAGE_LANGUAGE): string {
+  return (isPageTranslated() && document.documentElement.getAttribute('lang')) || pageLanguage
+}
+
+function waitForGoogleMark(language: string, pageLanguage: string): Promise<TranslateResult> {
+  return new Promise((resolve) => {
+    let timer = 0
+    const finish = (result: TranslateResult) => {
+      observer.disconnect()
+      window.clearTimeout(timer)
+      cancelWait = null
+      resolve(result)
+    }
+    const check = () => {
+      // While restoring, Google briefly keeps the class with lang already set to
+      // the page language; only losing the class means it has finished.
+      const applied = language === pageLanguage
+        ? !isPageTranslated()
+        : isPageTranslated() && readAppliedLanguage(pageLanguage) === language
+      if (applied) finish('applied')
+    }
+    const onTimeout = () => {
+      if (document.hidden) timer = window.setTimeout(onTimeout, APPLY_TIMEOUT_MS)
+      else finish('failed')
+    }
+    const observer = new MutationObserver(check)
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'lang'] })
+    timer = window.setTimeout(onTimeout, APPLY_TIMEOUT_MS)
+    cancelWait = () => finish('superseded')
+    check()
+  })
+}
+
+/**
+ * Asks Google for a language and resolves only when the page shows it.
+ * The last request always wins: an older one resolves as `superseded`.
+ */
+export async function translatePage(
+  language: string,
+  options: GoogleTranslateOptions & { loadScript?: boolean },
+): Promise<TranslateResult> {
+  const pageLanguage = options.pageLanguage || DEFAULT_PAGE_LANGUAGE
+  const html = document.documentElement
+  const switchId = ++currentSwitch
+  cancelWait?.()
+
+  if (!isPageTranslated()) {
+    if (html.lang && html.lang !== 'auto') originalLang = html.lang
+    if (language === pageLanguage) return 'applied'
+  }
+
+  const request = () => {
+    const combo = findGoogleTranslateCombo(options.targetId)
+    // Google omits the page's own language from the list; any other missing code
+    // would clear the select and silently restore the original page.
+    const listed = Array.from(combo?.options || []).some((option) => option.value === language)
+    return (listed || language === pageLanguage) && applyGoogleTranslateLanguage(language, options.targetId)
+  }
+
+  if (!request()) {
+    if (options.loadScript === false) return 'failed'
+    const ready = await ensureGoogleTranslate(options)
+    if (switchId !== currentSwitch) return 'superseded'
+    if (!ready || !request()) return 'failed'
+  }
+
+  const result = await waitForGoogleMark(language, pageLanguage)
+  if (result !== 'applied') return result
+  if (language === pageLanguage) {
+    html.lang = originalLang || pageLanguage // Google leaves lang="auto"
+    stopTitleSync()
+  } else {
+    startTitleSync()
+  }
+  return result
+}
+
+/**
+ * Google translates `<title>` once and later puts that copy back, even after an
+ * SPA has moved to another route. The mirror is ordinary text that Google
+ * translates with the rest of the page, and `<title>` copies the mirror.
+ */
+function syncTitle(): void {
+  if (!pageTitle || !titleMirror) return
+  if (titleMirror.dataset.source !== pageTitle) {
+    titleMirror.dataset.source = pageTitle
+    titleMirror.textContent = pageTitle
+  }
+  // document.title collapses spaces; comparing raw text would loop forever.
+  const title = (titleMirror.textContent || '').replace(/\s+/g, ' ').trim()
+  if (title && document.title !== title) document.title = title
+}
+
+function startTitleSync(): void {
+  if (titleMirror || !pageTitle) return
+  titleMirror = document.createElement('div')
+  titleMirror.className = 'ls-title-mirror'
+  titleMirror.setAttribute('aria-hidden', 'true')
+  document.body.appendChild(titleMirror)
+  titleObserver = new MutationObserver(syncTitle)
+  const changes = { childList: true, subtree: true, characterData: true }
+  titleObserver.observe(titleMirror, changes)
+  titleObserver.observe(document.head, changes)
+  syncTitle()
+}
+
+function stopTitleSync(): void {
+  titleObserver?.disconnect()
+  titleObserver = null
+  titleMirror?.remove()
+  titleMirror = null
+  if (pageTitle) document.title = pageTitle
+}
+
+/** Original (untranslated) title of the current route. Empty leaves `<title>` alone. */
+export function setGoogleTranslatePageTitle(title: string): void {
+  pageTitle = title
+  if (!isPageTranslated()) return
+  startTitleSync()
+  syncTitle()
 }
 
 export const GOOGLE_TRANSLATE_DEFAULTS = {

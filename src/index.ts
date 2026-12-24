@@ -7,7 +7,10 @@ export {
   ensureGoogleTranslate,
   findGoogleTranslateCombo,
   GOOGLE_TRANSLATE_DEFAULTS,
+  readAppliedLanguage,
   readGoogleTranslateLanguage,
+  setGoogleTranslatePageTitle,
+  translatePage,
   writeGoogleTranslateLanguage,
 } from './googleTranslate'
-export type { GoogleTranslateOptions } from './googleTranslate'
+export type { GoogleTranslateOptions, TranslateResult } from './googleTranslate'

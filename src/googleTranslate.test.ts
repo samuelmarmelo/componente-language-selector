@@ -5,6 +5,7 @@ import {
   ensureGoogleTranslate,
   findGoogleTranslateCombo,
   readGoogleTranslateLanguage,
+  translatePage,
   writeGoogleTranslateLanguage,
 } from './googleTranslate'
 
@@ -191,5 +192,37 @@ describe('Google Translate adapter', () => {
     expect(document.querySelectorAll('script[src*="translate.google.com/translate_a/element.js"]').length).toBe(1)
     expect(document.querySelectorAll('script[data-component-language-switcher-google-translate]').length).toBe(0)
     expect(findGoogleTranslateCombo('language-target')).not.toBeNull()
+  })
+
+  it('downloads the script again after a failure, without waiting for the timeout', async () => {
+    document.body.innerHTML = '<div id="language-target"></div>'
+    const script = () => document.querySelector<HTMLScriptElement>('script[data-component-language-switcher-google-translate]')
+    const pending = ensureGoogleTranslate({ targetId: 'language-target' })
+    const first = script()
+    first?.dispatchEvent(new Event('error'))
+    expect(await pending).toBe(false)
+    void ensureGoogleTranslate({ targetId: 'language-target', timeoutMs: 20 })
+    expect(script()).not.toBeNull()
+    expect(script()).not.toBe(first)
+  })
+
+  it('lets the last request win when Google is still loading', async () => {
+    document.body.innerHTML = '<div id="language-target"></div>'
+    const applied: string[] = []
+    const first = translatePage('en', { targetId: 'language-target' })
+    const second = translatePage('es', { targetId: 'language-target' })
+    const target = document.getElementById('language-target') as HTMLElement
+    target.innerHTML = '<select class="goog-te-combo"><option value="en">English</option><option value="es">Español</option></select>'
+    const combo = target.querySelector('select') as HTMLSelectElement
+    combo.addEventListener('change', () => {
+      applied.push(combo.value)
+      document.documentElement.className = 'translated-ltr'
+      document.documentElement.lang = combo.value
+    })
+    expect(await first).toBe('superseded')
+    expect(await second).toBe('applied')
+    expect(new Set(applied)).toEqual(new Set(['es']))
+    document.documentElement.className = ''
+    document.documentElement.lang = ''
   })
 })
