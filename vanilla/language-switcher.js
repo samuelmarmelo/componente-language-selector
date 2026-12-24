@@ -86,6 +86,9 @@ let badgeTimer = null;
 let applyObserver = null;
 let applyTimer = null;
 let currentSwitch = 0;
+let pendingRequest = '';
+let languageBefore = GT_SOURCE_LANGUAGE;
+let lateObserver = null;
 let pageLang = GT_SOURCE_LANGUAGE;
 let loaderFailed = false;
 let titleMirror = null;
@@ -132,8 +135,10 @@ function clearGoogleTranslateCookie() {
 
   const clear = 'googtrans=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/';
   try { document.cookie = clear; } catch (_) {}
-  try { document.cookie = `${clear}; domain=${location.hostname}`; } catch (_) {}
-  try { document.cookie = `${clear}; domain=.${location.hostname}`; } catch (_) {}
+  // O Google também grava no domínio pai (em www.site.com, grava em .site.com).
+  for (let domain = location.hostname; domain; domain = domain.split('.').slice(1).join('.')) {
+    try { document.cookie = `${clear}; domain=${domain}`; } catch (_) {}
+  }
 }
 
 function gtEnsureContainer() {
@@ -264,14 +269,30 @@ function cancelSwitch() {
   currentSwitch += 1;
   applyObserver?.disconnect();
   applyObserver = null;
+  lateObserver?.disconnect();
+  lateObserver = null;
   window.clearTimeout(applyTimer);
   return currentSwitch;
+}
+
+/**
+ * O Google não cancela um pedido em andamento: sem isto, a resposta atrasada
+ * traduziria a página depois de o seletor já ter voltado ao idioma anterior.
+ */
+function undoLateAnswer(googleCode) {
+  const late = pendingRequest;
+  if (!late || late === googleCode) return;
+  lateObserver = new MutationObserver(() => {
+    if (isLanguageApplied(late)) translateTo(googleCode);
+  });
+  lateObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'lang'] });
 }
 
 function waitForGoogle(googleCode, onFailure, onSuccess) {
   const check = () => {
     if (!isLanguageApplied(googleCode)) return;
     cancelSwitch();
+    pendingRequest = '';
     if (googleCode === GT_SOURCE_LANGUAGE) {
       document.documentElement.lang = pageLang; // o Google deixa lang="auto"
       stopTitleSync();
@@ -289,6 +310,7 @@ function waitForGoogle(googleCode, onFailure, onSuccess) {
       return;
     }
     cancelSwitch();
+    undoLateAnswer(languageBefore);
     console.warn('[lang-switcher] Google Translate carregou, mas não traduziu a página (CSP ou bloqueador).');
     onFailure?.();
   };
@@ -301,13 +323,20 @@ function doGTranslate(googleCode, onFailure, onSuccess, switchId, retry = 0) {
 
   const combo = getGoogleCombo();
   if (combo && combo.options.length > 0) {
+    // O português só entra na lista pouco depois da primeira tradução; antes disso o pedido seria ignorado.
+    const listed = Array.from(combo.options).some((option) => option.value === googleCode);
+    if (!listed && googleCode === GT_SOURCE_LANGUAGE && retry < MAX_RETRY) {
+      window.setTimeout(() => doGTranslate(googleCode, onFailure, onSuccess, switchId, retry + 1), 100);
+      return;
+    }
+    pendingRequest = googleCode;
     combo.value = googleCode;
     gtFireChange(combo);
     waitForGoogle(googleCode, onFailure, onSuccess);
     return;
   }
 
-  if (retry >= MAX_RETRY || (retry > 0 && loaderFailed)) {
+  if (retry >= MAX_RETRY || loaderFailed) {
     console.warn('[lang-switcher] Google Translate não carregou a tempo (select goog-te-combo ausente).');
     onFailure?.();
     return;
@@ -322,6 +351,16 @@ function translateTo(googleCode, onFailure, onSuccess) {
   const switchId = cancelSwitch();
   const lang = document.documentElement.getAttribute('lang');
   if (lang && lang !== 'auto' && isLanguageApplied(GT_SOURCE_LANGUAGE)) pageLang = lang;
+  if (googleCode === GT_SOURCE_LANGUAGE && isLanguageApplied(GT_SOURCE_LANGUAGE)) {
+    stopTitleSync();
+    undoLateAnswer(GT_SOURCE_LANGUAGE);
+    onSuccess?.();
+    return;
+  }
+  languageBefore = isLanguageApplied(GT_SOURCE_LANGUAGE)
+    ? GT_SOURCE_LANGUAGE
+    : document.documentElement.getAttribute('lang');
+  loaderFailed = false; // cada pedido merece um download novo
   gtLoadTlib();
   doGTranslate(googleCode, onFailure, onSuccess, switchId);
 }
@@ -640,10 +679,8 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
 
     // Já está em português: não há o que pedir ao Google.
     if (language.code === 'pt' && isLanguageApplied(GT_SOURCE_LANGUAGE)) {
-      cancelSwitch();
-      clearGoogleTranslateCookie();
+      resetToPortuguese();
       hideTranslatingBadge(true);
-      stopTitleSync();
       syncAllTriggers(language);
       return;
     }

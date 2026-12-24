@@ -252,6 +252,57 @@ test('trocas seguidas antes de o Google carregar: vale a última', async () => {
   }
 });
 
+test('resposta atrasada do Google é desfeita depois de voltar ao português', async () => {
+  const dom = installDom();
+  try {
+    document.documentElement.lang = 'pt-BR';
+    const switcher = await freshModule('late');
+    // Como no Chrome: a marca demora, e só depois dela "pt" entra na lista.
+    const { combo } = appendGoogleCombo(null, { responds: false });
+    combo.querySelector('[value="pt"]').remove();
+    const requests = [];
+    combo.addEventListener('change', () => { if (combo.value) requests.push(combo.value); });
+    const slot = document.createElement('div');
+    document.body.appendChild(slot);
+    switcher.renderLanguageSwitcher(slot);
+    slot.querySelector('[data-lang="en"]').click();
+    slot.querySelector('[data-lang="pt"]').click();
+    assert.equal(label(slot), 'Português BR');
+
+    document.documentElement.className = 'translated-ltr';
+    document.documentElement.lang = 'en';
+    await tick(50);
+    assert.ok(!requests.includes('pt'), 'pedir antes de "pt" existir seria ignorado');
+    combo.add(new window.Option('Português', 'pt'));
+    await until(() => requests.includes('pt'));
+    document.documentElement.className = '';
+    document.documentElement.lang = 'auto';
+    await tick();
+    assert.equal(document.documentElement.lang, 'pt-BR');
+    assert.equal(label(slot), 'Português BR');
+    assert.equal(switcher.getCurrentLang(), 'pt');
+  } finally {
+    removeDom(dom);
+  }
+});
+
+test('em segundo plano, script bloqueado falha uma vez em vez de baixar sem parar', async () => {
+  const dom = installDom({ cookie: 'googtrans=/pt/en;path=/' });
+  try {
+    Object.defineProperty(document, 'hidden', { get: () => true, configurable: true });
+    const switcher = await freshModule('blocked');
+    const slot = document.createElement('div');
+    document.body.appendChild(slot);
+    switcher.renderLanguageSwitcher(slot);
+    document.querySelector('script[data-samuel-google-translate]').onerror();
+    await until(notice);
+    assert.ok(notice());
+    assert.equal(document.querySelector('script[data-samuel-google-translate]'), null);
+  } finally {
+    removeDom(dom);
+  }
+});
+
 test('script do Google que falhou é baixado de novo na próxima tentativa', async () => {
   const dom = installDom();
   try {
