@@ -47,7 +47,7 @@ Por padrão, `loadGoogleTranslate` é `true`. Nesse modo, o componente cria uma 
 />
 ```
 
-A inicialização é feita com `autoDisplay: false`, portanto a UI visível é somente o seletor customizado. O componente não usa o elemento global `#google_translate_element` do host: cada instância renderiza um alvo invisível com ID próprio, mas só a primeira instância montada inicializa o Google; as demais reutilizam esse alvo, então o `TranslateElement` (e a restauração do idioma salvo no cookie) acontece uma única vez por página. Depois de instanciar `TranslateElement`, o adaptador espera até que o Google crie um `.goog-te-combo` populado. Se o script do host terminar de expor `window.google` depois da primeira tentativa, o polling reentra no inicializador; um marcador pendente recente evita construtores duplicados, mas marcadores antigos são tratados como estado parcial e recuperados. Só então aplica o idioma, atribui o valor ao select nativo e dispara dois eventos `change`, sequência usada pelo plugin para compatibilidade com o Website Translator em diferentes navegadores e versões. O valor do combo só prova que o pedido foi feito: a UI React confirma o novo rótulo quando o Google marca o `<html>` (classe `translated-ltr` ou `translated-rtl` e `lang` com o código pedido), e então todas as instâncias da página passam a exibir o mesmo idioma. Se a marca não vier em 10 s com a aba visível, o componente volta ao idioma que está de fato na página, corrige o cookie `googtrans` e mostra o aviso. Em trocas seguidas, vale a última escolha.
+A inicialização é feita com `autoDisplay: false`, portanto a UI visível é somente o seletor customizado. O componente não usa o elemento global `#google_translate_element` do host: sem `translateTargetId`, todas as instâncias usam um único alvo invisível no `<body>`, que continua lá quando o seletor desmonta; assim o `TranslateElement` (e a restauração do idioma salvo no cookie) acontece uma única vez por página. Depois de instanciar `TranslateElement`, o adaptador espera até que o Google crie um `.goog-te-combo` populado. Se o script do host terminar de expor `window.google` depois da primeira tentativa, o polling reentra no inicializador; um marcador pendente recente evita construtores duplicados, mas marcadores antigos são tratados como estado parcial e recuperados. Só então aplica o idioma, atribui o valor ao select nativo e dispara dois eventos `change`, sequência usada pelo plugin para compatibilidade com o Website Translator em diferentes navegadores e versões. O valor do combo só prova que o pedido foi feito: a UI React confirma o novo rótulo quando o Google marca o `<html>` (classe `translated-ltr` ou `translated-rtl` e `lang` com o código pedido), e então todas as instâncias da página passam a exibir o mesmo idioma. Se a marca não vier em 10 s com a aba visível, o componente volta ao idioma que está de fato na página, corrige o cookie `googtrans` e mostra o aviso. Em trocas seguidas, vale a última escolha. O Google não cancela um pedido em andamento e só aceita a volta ao idioma original pouco depois da primeira tradução; por isso, se uma tradução já abandonada chegar atrasada, o componente a desfaz.
 
 Se o site já inicializa o Google Translate no `index.html`, o host pode manter essa responsabilidade e fornecer um alvo estável:
 
@@ -93,8 +93,8 @@ Marque e-mails, marcas e rótulos curtos com `className="notranslate" translate=
 | `includedLanguages` | vazio (catálogo completo) | Restrição opcional do catálogo Google; nunca filtra posts ou projetos. |
 | `loadGoogleTranslate` | `true` | Carrega o script do Google ou permite que o host o gerencie. |
 | `googleTranslateScriptUrl` | URL oficial | Permite uma URL de script controlada pelo host. |
-| `translateTargetId` | ID gerado pelo React | ID estável do alvo Google quando o host gerencia a inicialização. |
-| `defaultLanguage` | `pt` | Label inicial antes da leitura do cookie. |
+| `translateTargetId` | alvo único no `<body>` | ID estável do alvo Google quando o host gerencia a inicialização. |
+| `defaultLanguage` | valor de `pageLanguage` | Label inicial antes da leitura do cookie. |
 | `className` | vazio | Classe adicional para o layout do host. |
 | `pageTitle` | vazio | Título original da rota atual, para SPAs. |
 | `onLanguageChange` | não definido | Callback depois que o Google traduz a página de fato. |
@@ -108,7 +108,7 @@ A versão estabilizada impõe quatro separações importantes:
 
 | Risco | Proteção implementada |
 |---|---|
-| Um seletor genérico ser confundido com filtro de idioma do conteúdo | A busca pelo select é escopada ao alvo gerado pela própria instância e ao seletor `.goog-te-combo`. |
+| Um seletor genérico ser confundido com filtro de idioma do conteúdo | A busca pelo select é escopada ao alvo do componente e ao seletor `.goog-te-combo`. |
 | O idioma ser transformado em rota ou query string | Não há `useNavigate`, `navigate`, `URLSearchParams`, `window.location`, links de idioma ou reload. |
 | A aplicação receber estado de posts | Não há props, imports ou callbacks de posts, categorias, slugs ou filtros de conteúdo. |
 | Um script auxiliar duplicar a interface | O carregamento do script é idempotente e o alvo Google fica invisível; o usuário interage somente com a UI customizada. |
@@ -134,7 +134,7 @@ bash tests/smoke.sh
 npm run test:vanilla
 ```
 
-O pacote foi validado com lint ESLint, onze testes unitários do adaptador, onze testes de interação do componente, dezessete testes da versão vanilla (`npm run test:vanilla`), typecheck/declaration build e build Vite. O smoke test também bloqueia referências de produção a navegação por locale, filtros de posts e query strings, além de verificar a espera pelo combo, a sequência dupla de `change`, a tag singleton sem `async` e a API do host disponibilizada tardiamente.
+O pacote foi validado com lint ESLint, onze testes unitários do adaptador, dezesseis testes de interação do componente, dezenove testes da versão vanilla (`npm run test:vanilla`), typecheck/declaration build e build Vite. O smoke test também bloqueia referências de produção a navegação por locale, filtros de posts e query strings, além de verificar a espera pelo combo, a sequência dupla de `change`, a tag singleton sem `async` e a API do host disponibilizada tardiamente.
 
 ## Versão vanilla
 
@@ -150,8 +150,8 @@ bash vanilla/tests/smoke.sh
 ### 2026-12-24
 
 - **Causa raiz documentada:** a CSP precisa de `'self'` em `frame-src` e `frame-ancestors` (veja CSP exigida).
-- **React e vanilla:** a troca só é confirmada pela marca do Google no `<html>`; a falha volta ao idioma real da página; vale a última escolha; o prazo não corre com a aba em segundo plano; o script que falhou é baixado de novo; o `lang` original é restaurado; o foco volta ao botão; o aviso só cita o Shields no Brave.
-- **React:** props e funções novas (`pageTitle`, `translatePage`, `readAppliedLanguage`, `setGoogleTranslatePageTitle`); idioma salvo que não pode ser aplicado volta ao original com aviso; idioma fora da lista do Google falha em vez de desfazer a tradução; o cookie usa `pageLanguage` como origem. **Mudança de comportamento:** `onLanguageChange` só é chamado depois da tradução, de forma assíncrona.
+- **React e vanilla:** a troca só é confirmada pela marca do Google no `<html>`; a falha volta ao idioma real da página; vale a última escolha; o prazo não corre com a aba em segundo plano; o script que falhou é baixado de novo; o `lang` original é restaurado; o foco volta ao botão; o aviso só cita o Shields no Brave; uma tradução que chega depois de o usuário voltar ao português, ou depois do prazo, é desfeita; o cookie também é apagado no domínio pai.
+- **React:** props e funções novas (`pageTitle`, `translatePage`, `readAppliedLanguage`, `setGoogleTranslatePageTitle`); idioma salvo que não pode ser aplicado volta ao original com aviso; idioma fora da lista do Google falha em vez de desfazer a tradução; o cookie usa `pageLanguage` como origem, que também é o rótulo inicial; o alvo do Google fica no `<body>` e sobrevive à desmontagem do seletor; com `loadGoogleTranslate={false}`, a seleção espera o combo do host. **Mudança de comportamento:** `onLanguageChange` só é chamado depois da tradução, de forma assíncrona.
 - **Vanilla:** `configureLanguageSwitcher({ getPageTitle })`, `data-i18n` para textos com tradução própria e portal que abre para cima quando falta espaço.
 
 ### 2026-09-29

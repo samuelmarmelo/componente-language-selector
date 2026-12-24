@@ -51,7 +51,7 @@ API exportada: `renderLanguageSwitcher`, `configureLanguageSwitcher`, `getCurren
 
 1. O `element.js` do Google **não** fica no HTML. Ele é injetado uma única vez (`window.gt_translate_script`) no primeiro hover, foco ou clique no seletor, ou logo no boot se o cookie `googtrans` guardar outro idioma.
 2. O `.goog-te-combo` nativo recebe o valor (dois eventos `change`, sequência de compatibilidade do GTranslate), e a troca é confirmada quando o Google marca o `<html>`: classe `translated-ltr` ou `translated-rtl` e `lang` com o código pedido. O valor do combo não prova a tradução, e a classe nunca aparece no `<body>`.
-3. Falha quando o combo não aparece após 30 tentativas (≈15 s) ou o Google não marca o `<html>` em 10 s. O prazo não corre com a aba em segundo plano. O seletor volta ao idioma que está na página e mostra o aviso; só no Brave ele cita o Shields. Em trocas seguidas, vale a última.
+3. Falha quando o combo não aparece após 30 tentativas (≈15 s) ou o Google não marca o `<html>` em 10 s. O prazo não corre com a aba em segundo plano. O seletor volta ao idioma que está na página e mostra o aviso; só no Brave ele cita o Shields. Em trocas seguidas, vale a última: o Google não cancela um pedido em andamento, então o seletor desfaz a tradução que chegar atrasada.
 4. Todas as instâncias exibem o mesmo idioma (`syncAllTriggers`), e o idioma salvo é restaurado uma única vez por página, mesmo com várias instâncias.
 5. Seletor, portal, selo e aviso são `notranslate` + `translate="no"`, para o Google não traduzir os nomes dos idiomas.
 
