@@ -264,7 +264,7 @@ function cancelSwitch() {
   currentSwitch += 1;
   applyObserver?.disconnect();
   applyObserver = null;
-  clearTimeout(applyTimer);
+  window.clearTimeout(applyTimer);
   return currentSwitch;
 }
 
@@ -402,7 +402,7 @@ function showTranslatingBadge(text) {
 }
 
 function hideTranslatingBadge(immediate = false) {
-  clearTimeout(badgeTimer);
+  window.clearTimeout(badgeTimer);
   if (!badge) return;
 
   const currentBadge = badge;
