@@ -32,6 +32,9 @@ grep -q 'notranslate' src/LanguageSwitcher.tsx
 grep -q 'translate="no"' src/LanguageSwitcher.tsx
 grep -q 'notifyLanguageApplied' src/LanguageSwitcher.tsx
 grep -q 'resolveTargetId' src/LanguageSwitcher.tsx
+# A troca só é confirmada pela marca do Google no <html>.
+grep -q 'translatePage' src/LanguageSwitcher.tsx
+grep -q 'waitForGoogleMark' src/googleTranslate.ts
 
 # Versão vanilla (backup da implementação em produção).
 bash vanilla/tests/smoke.sh

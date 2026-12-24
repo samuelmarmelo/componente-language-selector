@@ -47,7 +47,7 @@ Por padrão, `loadGoogleTranslate` é `true`. Nesse modo, o componente cria uma 
 />
 ```
 
-A inicialização é feita com `autoDisplay: false`, portanto a UI visível é somente o seletor customizado. O componente não usa o elemento global `#google_translate_element` do host: cada instância renderiza um alvo invisível com ID próprio, mas só a primeira instância montada inicializa o Google; as demais reutilizam esse alvo, então o `TranslateElement` (e a restauração do idioma salvo no cookie) acontece uma única vez por página. Depois de instanciar `TranslateElement`, o adaptador espera até que o Google crie um `.goog-te-combo` populado. Se o script do host terminar de expor `window.google` depois da primeira tentativa, o polling reentra no inicializador; um marcador pendente recente evita construtores duplicados, mas marcadores antigos são tratados como estado parcial e recuperados. Só então aplica o idioma, atribui o valor ao select nativo e dispara dois eventos `change`, sequência usada pelo plugin para compatibilidade com o Website Translator em diferentes navegadores e versões. A UI React confirma o novo rótulo somente quando a aplicação ao combo retorna sucesso, e então todas as instâncias da página passam a exibir o mesmo idioma; em falha, limpa/restaura o cookie `googtrans` e mantém o idioma anterior visível.
+A inicialização é feita com `autoDisplay: false`, portanto a UI visível é somente o seletor customizado. O componente não usa o elemento global `#google_translate_element` do host: cada instância renderiza um alvo invisível com ID próprio, mas só a primeira instância montada inicializa o Google; as demais reutilizam esse alvo, então o `TranslateElement` (e a restauração do idioma salvo no cookie) acontece uma única vez por página. Depois de instanciar `TranslateElement`, o adaptador espera até que o Google crie um `.goog-te-combo` populado. Se o script do host terminar de expor `window.google` depois da primeira tentativa, o polling reentra no inicializador; um marcador pendente recente evita construtores duplicados, mas marcadores antigos são tratados como estado parcial e recuperados. Só então aplica o idioma, atribui o valor ao select nativo e dispara dois eventos `change`, sequência usada pelo plugin para compatibilidade com o Website Translator em diferentes navegadores e versões. O valor do combo só prova que o pedido foi feito: a UI React confirma o novo rótulo quando o Google marca o `<html>` (classe `translated-ltr` ou `translated-rtl` e `lang` com o código pedido), e então todas as instâncias da página passam a exibir o mesmo idioma. Se a marca não vier em 10 s com a aba visível, o componente volta ao idioma que está de fato na página, corrige o cookie `googtrans` e mostra o aviso. Em trocas seguidas, vale a última escolha.
 
 Se o site já inicializa o Google Translate no `index.html`, o host pode manter essa responsabilidade e fornecer um alvo estável:
 
@@ -60,6 +60,31 @@ Se o site já inicializa o Google Translate no `index.html`, o host pode manter 
 
 O callback do host deve inicializar o Google Translate usando exatamente `apogeo-google-translate`. Nesse modo, o site deve disponibilizar um `.goog-te-combo` dentro desse alvo. A seleção aguarda o combo ficar disponível e populado; não há reload da página, alteração de rota ou consulta a posts. Para reproduzir o contrato do plugin, o adaptador mantém uma referência global ao script (`gt_translate_script`) e nunca insere uma segunda tag equivalente.
 
+## CSP exigida
+
+O script do Google cria um iframe com `src="#"`, ou seja, a própria página. Sem `'self'` em `frame-src` e em `frame-ancestors`, o Chrome 159 bloqueia esse iframe, o script do Google quebra e **nada é traduzido**, mesmo com o combo preenchido. Um site com CSP precisa de:
+
+```
+frame-src 'self' https://translate.google.com https://translate.googleapis.com;
+frame-ancestors 'self';
+```
+
+Troque também `X-Frame-Options: DENY` por `SAMEORIGIN`. Outros sites continuam sem poder enquadrar a página. As demais origens (`script-src`, `style-src`, `connect-src`, `img-src`) estão no [README da versão vanilla](vanilla/README.md#csp). Teste no Chrome atual: versões anteriores podem tolerar a CSP errada e esconder o defeito.
+
+## Título da página em SPAs
+
+O Google traduz o `<title>` uma vez e depois repõe a cópia que guardou, mesmo que a rota já tenha mudado. Em SPAs, passe o título original da rota atual em `pageTitle`:
+
+```tsx
+<LanguageSwitcher pageTitle="Contato | Meu site" />
+```
+
+O componente mantém o `<title>` traduzido e volta ao original em português. Sem a prop, ele não mexe no título.
+
+## Textos que o Google não deve traduzir
+
+Marque e-mails, marcas e rótulos curtos com `className="notranslate" translate="no"`. Sem isso, `contato@` vira `contact@` e um "Sobre" solto no menu vira "On".
+
 ## API
 
 | Prop | Padrão | Uso |
@@ -71,10 +96,11 @@ O callback do host deve inicializar o Google Translate usando exatamente `apogeo
 | `translateTargetId` | ID gerado pelo React | ID estável do alvo Google quando o host gerencia a inicialização. |
 | `defaultLanguage` | `pt` | Label inicial antes da leitura do cookie. |
 | `className` | vazio | Classe adicional para o layout do host. |
-| `onLanguageChange` | não definido | Callback após o `change` ser disparado no select Google. |
+| `pageTitle` | vazio | Título original da rota atual, para SPAs. |
+| `onLanguageChange` | não definido | Callback depois que o Google traduz a página de fato. |
 | `languages` | 8 idiomas | Lista de `{ code, label, flag }`; os códigos são enviados somente ao Google Translate. |
 
-O adaptador também exporta `readGoogleTranslateLanguage`, `writeGoogleTranslateLanguage`, `applyGoogleTranslateLanguage`, `findGoogleTranslateCombo` e `ensureGoogleTranslate` para integrações avançadas.
+O adaptador também exporta `readGoogleTranslateLanguage`, `writeGoogleTranslateLanguage`, `applyGoogleTranslateLanguage`, `findGoogleTranslateCombo`, `ensureGoogleTranslate`, `translatePage`, `readAppliedLanguage` e `setGoogleTranslatePageTitle` para integrações avançadas. `applyGoogleTranslateLanguage` só faz o pedido ao combo; use `translatePage` para saber se a página foi traduzida.
 
 ## Por que não age como filtro de posts
 
@@ -93,7 +119,7 @@ O smoke test procura regressões dessas categorias no código de produção e os
 
 O trigger usa `aria-haspopup="listbox"`, `aria-expanded` e `aria-controls`. As opções usam `role="option"` e `aria-selected`; o menu responde a `Enter`, espaço, setas, `Home`, `End` e `Escape`. As flags são decorativas porque o nome do idioma permanece textual. O foco visível e o modo `prefers-reduced-motion` são preservados, e o dropdown fecha quando o usuário clica fora.
 
-Quando o Google não consegue preencher o combo e a tentativa termina em falha, o componente mantém o idioma anterior e mostra um aviso `role="alert"` com instruções para usuários do Brave: abrir o ícone do leão, ajustar Shields para o site e, se necessário, permitir JavaScript e cookies antes de recarregar. O aviso inclui o [Brave Help Center](https://support.brave.com/hc/en-us/articles/360023646212-How-do-I-configure-global-and-site-specific-Shields-settings) e pode ser fechado sem alterar a URL ou o conteúdo.
+Quando o Google não responde ou não traduz a página, o componente mantém o idioma anterior e mostra um aviso `role="alert"`. Fora do Brave, o texto é neutro (conexão e bloqueador de anúncios). No Brave, ensina a abrir o ícone do leão, ajustar Shields para o site e, se necessário, permitir JavaScript e cookies antes de recarregar, com link para o [Brave Help Center](https://support.brave.com/hc/en-us/articles/360023646212-How-do-I-configure-global-and-site-specific-Shields-settings) e pode ser fechado sem alterar a URL ou o conteúdo.
 
 A direção visual foi mantida próxima ao Apogeo: fundo escuro translúcido, acento dourado, dropdown alinhado à direita, label antes da bandeira e adaptação para telas estreitas. As classes são específicas (`ls-*`) e os principais valores são tokens CSS para reduzir vazamento em sites consumidores.
 
@@ -108,7 +134,7 @@ bash tests/smoke.sh
 npm run test:vanilla
 ```
 
-O pacote foi validado com lint ESLint, nove testes unitários do adaptador, seis testes de interação do componente, dez testes da versão vanilla (`npm run test:vanilla`), typecheck/declaration build e build Vite. O smoke test também bloqueia referências de produção a navegação por locale, filtros de posts e query strings, além de verificar a espera pelo combo, a sequência dupla de `change`, a tag singleton sem `async` e a API do host disponibilizada tardiamente.
+O pacote foi validado com lint ESLint, onze testes unitários do adaptador, onze testes de interação do componente, dezessete testes da versão vanilla (`npm run test:vanilla`), typecheck/declaration build e build Vite. O smoke test também bloqueia referências de produção a navegação por locale, filtros de posts e query strings, além de verificar a espera pelo combo, a sequência dupla de `change`, a tag singleton sem `async` e a API do host disponibilizada tardiamente.
 
 ## Versão vanilla
 
@@ -120,6 +146,13 @@ bash vanilla/tests/smoke.sh
 ```
 
 ## Changelog
+
+### 2026-12-24
+
+- **Causa raiz documentada:** a CSP precisa de `'self'` em `frame-src` e `frame-ancestors` (veja CSP exigida).
+- **React e vanilla:** a troca só é confirmada pela marca do Google no `<html>`; a falha volta ao idioma real da página; vale a última escolha; o prazo não corre com a aba em segundo plano; o script que falhou é baixado de novo; o `lang` original é restaurado; o foco volta ao botão; o aviso só cita o Shields no Brave.
+- **React:** props e funções novas (`pageTitle`, `translatePage`, `readAppliedLanguage`, `setGoogleTranslatePageTitle`); idioma salvo que não pode ser aplicado volta ao original com aviso; idioma fora da lista do Google falha em vez de desfazer a tradução; o cookie usa `pageLanguage` como origem. **Mudança de comportamento:** `onLanguageChange` só é chamado depois da tradução, de forma assíncrona.
+- **Vanilla:** `configureLanguageSwitcher({ getPageTitle })`, `data-i18n` para textos com tradução própria e portal que abre para cima quando falta espaço.
 
 ### 2026-09-29
 
