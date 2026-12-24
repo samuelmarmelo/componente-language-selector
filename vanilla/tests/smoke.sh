@@ -26,9 +26,10 @@ if grep -In -E 'lang-change|sn_lang|localStorage\.(getItem|setItem)|URLSearchPar
   exit 1
 fi
 
-# Correção 2026-09: nada de esperar a classe translated-* no <body>.
-forbid "includes('translated-')" "$JS"
-forbid 'MutationObserver' "$JS"
+# A troca é confirmada pela marca do Google no <html>; no <body> ela nunca aparece.
+forbid 'document.body.className' "$JS"
+grep -q 'isLanguageApplied' "$JS"
+grep -q 'translated-(ltr|rtl)' "$JS"
 
 grep -q 'googtrans' "$JS"
 grep -q 'goog-te-combo' "$JS"

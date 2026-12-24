@@ -149,6 +149,17 @@ body { top: 0 !important; }
 #google_translate_element2 { display: none !important; }
 .skiptranslate { display: none !important; }
 font font { background-color: transparent !important; box-shadow: none !important; }
+/* Precisa ficar dentro da tela: o Google só traduz o que está visível. */
+.lang-title-mirror {
+  position: fixed;
+  top: 0;
+  left: 0;
+  max-width: 100vw;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+}
 
 /* ── Selo "traduzindo" (indicador de carregamento de idioma) ── */
 .lang-translating-badge {

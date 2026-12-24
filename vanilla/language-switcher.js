@@ -10,15 +10,17 @@
  * Ativação assíncrona (contrato de samuelmarmelo/componente-language-selector):
  * - o script do Google NÃO é carregado no HTML; ele é injetado sob demanda
  *   (hover/foco/clique no seletor) ou logo após o boot se houver idioma salvo;
- * - a troca é confirmada quando o combo nativo recebe o valor (dois `change`);
- * - falha só quando o combo não aparece dentro do limite de tentativas.
+ * - a troca é confirmada quando o Google marca o <html> (classe `translated-*`
+ *   e `lang` do idioma pedido), não quando o combo recebe o valor;
+ * - falha quando o combo não aparece ou o Google não marca o <html> a tempo.
  * Todas as instâncias (header, drawer) exibem o mesmo idioma.
  * O seletor e seus textos são marcados notranslate para não serem traduzidos.
  *
  * Cópia autocontida (sem imports) da implementação em produção do site
  * samuelwebdesign. As bandeiras são servidas por padrão em `/icons/flags/`;
- * use `configureLanguageSwitcher({ flagBasePath })` antes de renderizar para
- * apontar para outra pasta (os SVGs estão em `vanilla/flags/`).
+ * use `configureLanguageSwitcher({ flagBasePath, getPageTitle })` antes de
+ * renderizar para apontar para outra pasta (os SVGs estão em `vanilla/flags/`)
+ * e, em SPAs, para manter o <title> da rota atual traduzido.
  */
 
 const GT_SOURCE_LANGUAGE = 'pt';
@@ -27,6 +29,7 @@ const GT_SCRIPT_URL = 'https://translate.google.com/translate_a/element.js';
 const GT_CALLBACK_NAME = 'googleTranslateElementInit2';
 const GT_SCRIPT_ATTRIBUTE = 'data-samuel-google-translate';
 const MAX_RETRY = 30;
+const APPLY_TIMEOUT = 10000;
 
 const GT_MAP = {
   en: 'en',
@@ -62,11 +65,16 @@ function applyFlagBasePath(basePath) {
 
 applyFlagBasePath(DEFAULT_FLAG_BASE_PATH);
 
+let getPageTitle = null;
+
 /**
  * Configuração opcional do host. Chame antes de `renderLanguageSwitcher`.
- * @param {{ flagBasePath?: string }} options
+ * `getPageTitle` devolve o título original da rota atual; enquanto devolver
+ * vazio, o componente não mexe no <title>.
+ * @param {{ flagBasePath?: string, getPageTitle?: () => string }} options
  */
-export function configureLanguageSwitcher({ flagBasePath } = {}) {
+export function configureLanguageSwitcher({ flagBasePath, getPageTitle: readTitle } = {}) {
+  if (typeof readTitle === 'function') getPageTitle = readTitle;
   if (typeof flagBasePath === 'string' && flagBasePath.trim()) {
     applyFlagBasePath(flagBasePath.trim());
   }
@@ -75,6 +83,16 @@ export function configureLanguageSwitcher({ flagBasePath } = {}) {
 let activePortal = null;
 let badge = null;
 let badgeTimer = null;
+let applyObserver = null;
+let applyTimer = null;
+let currentSwitch = 0;
+let pendingRequest = '';
+let languageBefore = GT_SOURCE_LANGUAGE;
+let lateObserver = null;
+let pageLang = GT_SOURCE_LANGUAGE;
+let loaderFailed = false;
+let titleMirror = null;
+let titleObserver = null;
 let permissionNotice = null;
 let instanceCounter = 0;
 let googleCallbackInstalled = false;
@@ -117,8 +135,10 @@ function clearGoogleTranslateCookie() {
 
   const clear = 'googtrans=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/';
   try { document.cookie = clear; } catch (_) {}
-  try { document.cookie = `${clear}; domain=${location.hostname}`; } catch (_) {}
-  try { document.cookie = `${clear}; domain=.${location.hostname}`; } catch (_) {}
+  // O Google também grava no domínio pai (em www.site.com, grava em .site.com).
+  for (let domain = location.hostname; domain; domain = domain.split('.').slice(1).join('.')) {
+    try { document.cookie = `${clear}; domain=${domain}`; } catch (_) {}
+  }
 }
 
 function gtEnsureContainer() {
@@ -218,7 +238,12 @@ export function gtLoadTlib() {
       script.async = false;
       script.src = `${GT_SCRIPT_URL}?cb=${GT_CALLBACK_NAME}`;
       script.setAttribute(GT_SCRIPT_ATTRIBUTE, 'true');
+      loaderFailed = false;
       script.onerror = function () {
+        // Sem isto, a próxima tentativa reaproveitaria a tag que já falhou.
+        loaderFailed = true;
+        this.remove();
+        window.gt_translate_script = null;
         console.warn('[lang-switcher] Script do Google Translate não carregou (rede, CSP ou bloqueador de anúncios).');
       };
       (document.body || document.head).appendChild(script);
@@ -232,38 +257,156 @@ export function gtLoadTlib() {
   return true;
 }
 
-function doGTranslate(langPair, onFailure, retry = 0, onSuccess = null) {
-  const lang = typeof langPair === 'string' ? langPair.split('|')[1] : langPair?.value?.split('|')[1];
-  if (!lang) return false;
+/** O Google marca o <html>, não o <body>, assim que aplica ou desfaz a tradução. */
+function isLanguageApplied(googleCode) {
+  const html = document.documentElement;
+  const translated = /\btranslated-(ltr|rtl)\b/.test(html.className);
+  return googleCode === GT_SOURCE_LANGUAGE ? !translated : translated && html.getAttribute('lang') === googleCode;
+}
+
+/** Invalida a troca em andamento: vale sempre a última escolha. */
+function cancelSwitch() {
+  currentSwitch += 1;
+  applyObserver?.disconnect();
+  applyObserver = null;
+  lateObserver?.disconnect();
+  lateObserver = null;
+  window.clearTimeout(applyTimer);
+  return currentSwitch;
+}
+
+/**
+ * O Google não cancela um pedido em andamento: sem isto, a resposta atrasada
+ * traduziria a página depois de o seletor já ter voltado ao idioma anterior.
+ */
+function undoLateAnswer(googleCode) {
+  const late = pendingRequest;
+  if (!late || late === googleCode) return;
+  lateObserver = new MutationObserver(() => {
+    if (isLanguageApplied(late)) translateTo(googleCode);
+  });
+  lateObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'lang'] });
+}
+
+function waitForGoogle(googleCode, onFailure, onSuccess) {
+  const check = () => {
+    if (!isLanguageApplied(googleCode)) return;
+    cancelSwitch();
+    pendingRequest = '';
+    if (googleCode === GT_SOURCE_LANGUAGE) {
+      document.documentElement.lang = pageLang; // o Google deixa lang="auto"
+      stopTitleSync();
+    } else {
+      startTitleSync();
+    }
+    onSuccess?.();
+  };
+  applyObserver = new MutationObserver(check);
+  applyObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'lang'] });
+  const onTimeout = () => {
+    // Em segundo plano o navegador segura o Google; o prazo só vale com a aba à vista.
+    if (document.hidden) {
+      applyTimer = window.setTimeout(onTimeout, APPLY_TIMEOUT);
+      return;
+    }
+    cancelSwitch();
+    undoLateAnswer(languageBefore);
+    console.warn('[lang-switcher] Google Translate carregou, mas não traduziu a página (CSP ou bloqueador).');
+    onFailure?.();
+  };
+  applyTimer = window.setTimeout(onTimeout, APPLY_TIMEOUT);
+  check();
+}
+
+function doGTranslate(googleCode, onFailure, onSuccess, switchId, retry = 0) {
+  if (switchId !== currentSwitch) return;
 
   const combo = getGoogleCombo();
   if (combo && combo.options.length > 0) {
-    combo.value = lang;
+    // O português só entra na lista pouco depois da primeira tradução; antes disso o pedido seria ignorado.
+    const listed = Array.from(combo.options).some((option) => option.value === googleCode);
+    if (!listed && googleCode === GT_SOURCE_LANGUAGE && retry < MAX_RETRY) {
+      window.setTimeout(() => doGTranslate(googleCode, onFailure, onSuccess, switchId, retry + 1), 100);
+      return;
+    }
+    pendingRequest = googleCode;
+    combo.value = googleCode;
     gtFireChange(combo);
-    onSuccess?.();
-    return true;
+    waitForGoogle(googleCode, onFailure, onSuccess);
+    return;
   }
 
-  if (retry >= MAX_RETRY) {
+  if (retry >= MAX_RETRY || loaderFailed) {
     console.warn('[lang-switcher] Google Translate não carregou a tempo (select goog-te-combo ausente).');
     onFailure?.();
-    return false;
+    return;
   }
 
   gtLoadTlib();
-  window.setTimeout(() => doGTranslate(langPair, onFailure, retry + 1, onSuccess), 500);
-  return false;
+  const nextRetry = document.hidden ? retry : retry + 1;
+  window.setTimeout(() => doGTranslate(googleCode, onFailure, onSuccess, switchId, nextRetry), 500);
 }
 
 function translateTo(googleCode, onFailure, onSuccess) {
+  const switchId = cancelSwitch();
+  const lang = document.documentElement.getAttribute('lang');
+  if (lang && lang !== 'auto' && isLanguageApplied(GT_SOURCE_LANGUAGE)) pageLang = lang;
+  if (googleCode === GT_SOURCE_LANGUAGE && isLanguageApplied(GT_SOURCE_LANGUAGE)) {
+    stopTitleSync();
+    undoLateAnswer(GT_SOURCE_LANGUAGE);
+    onSuccess?.();
+    return;
+  }
+  languageBefore = isLanguageApplied(GT_SOURCE_LANGUAGE)
+    ? GT_SOURCE_LANGUAGE
+    : document.documentElement.getAttribute('lang');
+  loaderFailed = false; // cada pedido merece um download novo
   gtLoadTlib();
-  doGTranslate(`${GT_SOURCE_LANGUAGE}|${googleCode}`, onFailure, 0, onSuccess);
+  doGTranslate(googleCode, onFailure, onSuccess, switchId);
 }
 
 function resetToPortuguese(onFailure, onSuccess) {
   clearGoogleTranslateCookie();
-  gtLoadTlib();
-  doGTranslate(`${GT_SOURCE_LANGUAGE}|${GT_SOURCE_LANGUAGE}`, onFailure, 0, onSuccess);
+  translateTo(GT_SOURCE_LANGUAGE, onFailure, onSuccess);
+}
+
+/**
+ * O Google traduz o <title> uma vez e depois repõe o que guardou, mesmo que o
+ * usuário já tenha mudado de página (SPA). O espelho é um texto comum, que o
+ * Google traduz como o resto da página; o <title> copia o espelho.
+ */
+function syncTitle() {
+  const source = getPageTitle?.();
+  if (!source || !titleMirror) return;
+  if (titleMirror.dataset.source !== source) {
+    titleMirror.dataset.source = source;
+    titleMirror.textContent = source;
+  }
+  // document.title devolve os espaços colapsados; sem normalizar, o observer entraria em laço.
+  const title = titleMirror.textContent.replace(/\s+/g, ' ').trim();
+  if (title && document.title !== title) document.title = title;
+}
+
+function startTitleSync() {
+  if (titleMirror || !getPageTitle) return;
+  titleMirror = document.createElement('div');
+  titleMirror.className = 'lang-title-mirror';
+  titleMirror.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(titleMirror);
+  titleObserver = new MutationObserver(syncTitle);
+  const changes = { childList: true, subtree: true, characterData: true };
+  titleObserver.observe(titleMirror, changes);
+  titleObserver.observe(document.head, changes);
+  syncTitle();
+}
+
+function stopTitleSync() {
+  titleObserver?.disconnect();
+  titleObserver = null;
+  titleMirror?.remove();
+  titleMirror = null;
+  const source = getPageTitle?.();
+  if (source) document.title = source;
 }
 
 /**
@@ -298,7 +441,7 @@ function showTranslatingBadge(text) {
 }
 
 function hideTranslatingBadge(immediate = false) {
-  clearTimeout(badgeTimer);
+  window.clearTimeout(badgeTimer);
   if (!badge) return;
 
   const currentBadge = badge;
@@ -332,18 +475,14 @@ function showGooglePermissionNotice() {
 
   const title = document.createElement('strong');
   title.className = 'lang-permission-notice__title';
-  title.textContent = 'Google Tradutor bloqueado';
+  title.textContent = 'Não foi possível traduzir a página';
 
   const message = document.createElement('p');
   message.className = 'lang-permission-notice__message';
-  message.textContent = 'No Brave, clique no ícone do leão (Shields) ao lado da barra de endereço e permita este site. Se necessário, permita JavaScript e cookies ou desative o Shields somente para este site; depois, recarregue a página.';
-
-  const help = document.createElement('a');
-  help.className = 'lang-permission-notice__help';
-  help.href = 'https://support.brave.com/hc/en-us/articles/360023646212-How-do-I-configure-global-and-site-specific-Shields-settings';
-  help.target = '_blank';
-  help.rel = 'noopener noreferrer';
-  help.textContent = 'Como ajustar o Shields no Brave';
+  const isBrave = Boolean(window.navigator.brave);
+  message.textContent = isBrave
+    ? 'No Brave, clique no ícone do leão (Shields) ao lado da barra de endereço e permita este site. Se necessário, permita JavaScript e cookies ou desative o Shields somente para este site; depois, recarregue a página.'
+    : 'O Google Tradutor não respondeu. Verifique a conexão, libere este site no bloqueador de anúncios, se usar um, e tente de novo.';
 
   const close = document.createElement('button');
   close.className = 'lang-permission-notice__close';
@@ -352,17 +491,33 @@ function showGooglePermissionNotice() {
   close.textContent = '×';
   close.addEventListener('click', hideGooglePermissionNotice, { once: true });
 
-  content.append(title, message, help);
+  content.append(title, message);
+  if (isBrave) {
+    const help = document.createElement('a');
+    help.className = 'lang-permission-notice__help';
+    help.href = 'https://support.brave.com/hc/en-us/articles/360023646212-How-do-I-configure-global-and-site-specific-Shields-settings';
+    help.target = '_blank';
+    help.rel = 'noopener noreferrer';
+    help.textContent = 'Como ajustar o Shields no Brave';
+    content.append(help);
+  }
   notice.append(content, close);
   document.body.appendChild(notice);
   permissionNotice = notice;
 }
 
-/** Atualiza o rótulo de todas as instâncias (header, drawer, etc.). */
+/** Atualiza o rótulo de todas as instâncias (header, drawer, etc.) e os textos com tradução própria. */
 function syncAllTriggers(language) {
   if (typeof document === 'undefined') return;
   document.querySelectorAll('.lang-switcher[data-language-switcher="google-translate"]')
     .forEach((instance) => updateTrigger(instance, language));
+  document.querySelectorAll('[data-i18n]').forEach((element) => {
+    try {
+      const labels = JSON.parse(element.dataset.i18n);
+      const text = labels[language.code] || labels.pt;
+      if (typeof text === 'string') element.textContent = text;
+    } catch (_) {}
+  });
 }
 
 function updateTrigger(switcher, language) {
@@ -414,7 +569,9 @@ function closePortal() {
 function positionPortal(portal, trigger, direction) {
   const rect = trigger.getBoundingClientRect();
   if (direction === 'down-portal') {
-    portal.style.top = `${rect.bottom + 6}px`;
+    const below = rect.bottom + 6;
+    const fits = below + portal.offsetHeight <= window.innerHeight;
+    portal.style.top = `${fits ? below : Math.max(6, rect.top - portal.offsetHeight - 6)}px`;
     portal.style.left = `${rect.left}px`;
     return;
   }
@@ -493,9 +650,11 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
   const selectLanguage = (langCode) => {
     hideGooglePermissionNotice();
     const language = LANGUAGES.find((item) => item.code === langCode) || LANGUAGES[0];
-    const previousCode = getCurrentLang();
+    // Do <html>, não do cookie: o cookie já guarda uma escolha que pode ter falhado.
+    const previousCode = isLanguageApplied(GT_SOURCE_LANGUAGE)
+      ? 'pt'
+      : GT_TO_UI[document.documentElement.getAttribute('lang')] || 'pt';
     const previousLanguage = LANGUAGES.find((item) => item.code === previousCode) || LANGUAGES[0];
-    let outcomeHandled = false;
 
     const restorePreviousLanguage = () => {
       if (previousCode === 'pt') clearGoogleTranslateCookie();
@@ -504,8 +663,6 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
     };
 
     const onFailure = () => {
-      if (outcomeHandled) return;
-      outcomeHandled = true;
       restorePreviousLanguage();
       hideTranslatingBadge(true);
       showGooglePermissionNotice();
@@ -514,13 +671,19 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
     };
 
     const onTranslated = () => {
-      if (outcomeHandled) return;
-      outcomeHandled = true;
       hideGooglePermissionNotice();
       syncAllTriggers(language);
-      // O Google aplica a tradução de forma assíncrona; o selo sai logo depois.
+      // O texto traduzido chega da rede logo depois da marca no <html>.
       window.setTimeout(() => hideTranslatingBadge(), 900);
     };
+
+    // Já está em português: não há o que pedir ao Google.
+    if (language.code === 'pt' && isLanguageApplied(GT_SOURCE_LANGUAGE)) {
+      resetToPortuguese();
+      hideTranslatingBadge(true);
+      syncAllTriggers(language);
+      return;
+    }
 
     showTranslatingBadge(language.code === 'pt' ? 'restaurando' : 'traduzindo');
 
@@ -529,9 +692,6 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
       return;
     }
 
-    // Sucesso = combo nativo aplicado (contrato da referência). Não observe a
-    // classe `translated-*` no <body>: o Google a coloca no <html>, e a troca
-    // "expirava" e era desfeita mesmo com a página traduzida (bug 2026-09).
     writeGoogleTranslateCookie(GT_MAP[language.code]);
     translateTo(GT_MAP[language.code], onFailure, onTranslated);
   };
@@ -585,17 +745,19 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
       if (!button) return;
       selectLanguage(button.dataset.lang);
       close();
+      trigger.focus();
     });
 
     const reposition = () => positionPortal(portal, trigger, direction);
     const outsideClick = (event) => {
       if (!trigger.contains(event.target) && !portal.contains(event.target)) close();
     };
-    window.addEventListener('scroll', reposition, { passive: true });
+    // capture: acompanha também a rolagem do painel do drawer.
+    window.addEventListener('scroll', reposition, { capture: true, passive: true });
     window.addEventListener('resize', reposition, { passive: true });
     document.addEventListener('click', outsideClick, true);
     portal._cleanup = () => {
-      window.removeEventListener('scroll', reposition);
+      window.removeEventListener('scroll', reposition, { capture: true });
       window.removeEventListener('resize', reposition);
       document.removeEventListener('click', outsideClick, true);
     };
@@ -638,6 +800,7 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
       if (!button) return;
       selectLanguage(button.dataset.lang);
       closeInline();
+      trigger.focus();
     });
   }
 
@@ -646,8 +809,11 @@ export function renderLanguageSwitcher(container, { direction = 'down' } = {}) {
   const savedCode = readGoogleTranslateCode();
   if (!savedLanguageRestoreStarted && savedCode && savedCode !== GT_SOURCE_LANGUAGE && GT_TO_UI[savedCode]) {
     savedLanguageRestoreStarted = true;
-    gtLoadTlib();
-    doGTranslate(`${GT_SOURCE_LANGUAGE}|${savedCode}`, showGooglePermissionNotice);
+    translateTo(savedCode, () => {
+      clearGoogleTranslateCookie();
+      syncAllTriggers(LANGUAGES[0]);
+      showGooglePermissionNotice();
+    }, () => syncAllTriggers(LANGUAGES.find((item) => item.code === GT_TO_UI[savedCode])));
   }
 
   return switcher;
